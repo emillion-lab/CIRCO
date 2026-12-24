@@ -375,6 +375,8 @@ export class Room extends DurableObject {
     this.send(server, { type: "hello", room: id, nick, history, people: this.people(), agents: publicBots(), archived: !!TOPICS[id], strikes, rules: { strikesToBan: RULES.strikesToBan, reportsToBan: RULES.reportsToBan } });
     this.broadcast({ type: "join", nick }, server);
     await this.sync();
+    const lastLine = this.recent(1)[0];
+    if (id && TOPICS[id] && !this.scene() && (!lastLine || Date.now() - lastLine.t > BOT_RULES.quietMs)) await this.startScene(id, BOT_RULES.visitorTurns);
     return done();
   }
 
@@ -472,7 +474,7 @@ export class Room extends DurableObject {
     return new Map([...seen].map(([nick, key]) => [nick, this.person(key)]));
   }
   recent(n) { return this.sql.exec("SELECT t, nick, kind, text, rude FROM msgs ORDER BY t DESC LIMIT ?", n).toArray().reverse(); }
-  async startScene(id) {
+  async startScene(id, turns = BOT_RULES.sceneTurns) {
     this.sql.exec("INSERT INTO meta(k,v) VALUES('id',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", id);
     // people are talking to each other here: leave them alone
     if (this.people().length > 1 && this.recent(5).some(m => !byNick(m.nick) && m.t > Date.now() - 5 * 60e3)) return;
@@ -480,7 +482,7 @@ export class Room extends DurableObject {
     const list = TOPICS[id], old = Number(this.sql.exec("SELECT v FROM meta WHERE k='topic'").toArray()[0]?.v ?? -1);
     const next = old < 0 ? Math.floor(Math.random() * list.length) : (old + 1) % list.length;
     this.sql.exec("INSERT INTO meta(k,v) VALUES('topic',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", String(next));
-    this.scene({ topic: list[next], cast: pickCast(3, id), turns: between(BOT_RULES.sceneTurns), opening: true, fails: 0 });
+    this.scene({ topic: list[next], cast: pickCast(3, id), turns: between(turns), opening: true, fails: 0 });
     await this.ctx.storage.setAlarm(Date.now() + 1000);
   }
   /* a person wrote: answer when they are alone here, joined the agents' talk, or named an agent */
@@ -500,7 +502,7 @@ export class Room extends DurableObject {
     if (!(await hub.botMay(bot.nick, !s.person))) return this.scene(null);
     let ok = false, late = false, used = 0, error = null;
     try {
-      const r = await askBot(this.env.AI, bot, { room: id, history, topic: s.topic, opening: s.opening, ask: s.ask });
+      const r = await askBot(this.env.AI, bot, { room: id, history, topic: s.topic, opening: s.opening, ask: s.ask, cast: s.cast });
       late = !!this.scene()?.ask && this.scene().ask.id !== s.ask?.id;
       used = r.neurons;
       if (!r.text) error = "empty";
