@@ -419,22 +419,23 @@ export class Room extends DurableObject {
     const s = this.scene(), named = mentioned(msg.text).map(b => b.nick);
     if (!named.length && this.people().length > 1) return;
     const cast = [...new Set([...named, ...(s ? s.cast : pickCast(2))])].slice(0, 3);
-    this.scene({ topic: s && !s.opening ? s.topic : null, cast, turns: Math.max(BOT_RULES.answerTurns, s ? s.turns : 0), opening: false, person: true, fails: 0 });
+    this.scene({ topic: s && !s.opening ? s.topic : null, cast, turns: Math.max(BOT_RULES.answerTurns, s ? s.turns : 0), opening: false, person: true, fails: 0, ask: { id: msg.id, nick: msg.nick, text: msg.text, to: named[0] || null } });
     await this.ctx.storage.setAlarm(Date.now() + between(BOT_RULES.answerGapMs));
   }
   async alarm() {
     const s = this.scene(), id = this.roomId();
     if (!s || !id) return;
     const hub = this.hub(), history = this.recent(BOT_RULES.historyLines).filter(m => !m.rude), last = history[history.length - 1];
-    const bot = byNick(nextSpeaker(s.cast, s.opening ? null : last));
+    const bot = byNick(nextSpeaker(s.cast, s.opening ? null : last, s.ask));
     if (!(await hub.botMay(bot.nick, !s.person))) return this.scene(null);
-    let ok = false, used = 0, error = null;
+    let ok = false, late = false, used = 0, error = null;
     try {
-      const r = await askBot(this.env.AI, bot, { room: id, history, topic: s.topic, opening: s.opening });
+      const r = await askBot(this.env.AI, bot, { room: id, history, topic: s.topic, opening: s.opening, ask: s.ask });
+      late = !!this.scene()?.ask && this.scene().ask.id !== s.ask?.id;
       used = r.neurons;
       if (!r.text) error = "empty";
       else if (checkText(r.text).level) error = "rude";
-      else {
+      else if (!late) { // late: a person asked something meanwhile, so this line is dropped and they are answered first
         const msg = { id: crypto.randomUUID().replace(/-/g, "").slice(0, 16), t: Date.now(), nick: bot.nick, kind: "msg", text: r.text, rude: false };
         this.sql.exec("INSERT INTO msgs(id,t,nick,kind,text,rude,author) VALUES(?,?,?,?,?,?,?)", msg.id, msg.t, msg.nick, msg.kind, msg.text, 0, JSON.stringify(["b:" + bot.nick]));
         this.broadcast({ type: "msg", msg: { ...msg, bot: true } });
@@ -442,12 +443,13 @@ export class Room extends DurableObject {
       }
     } catch (e) { error = isQuota(e && e.message) ? "quota" : String((e && e.message) || e).slice(0, 160); }
     await hub.botDone(id, bot.nick, used, error);
-    const now = this.scene() || s; // a person may have written while the model was thinking
-    const fresh = !!now.person && !s.person;
-    now.turns -= ok && !fresh ? 1 : 0;
-    now.fails = ok ? 0 : (now.fails || 0) + 1;
-    if (ok) now.opening = false;
-    else if (now.cast.length > 1) now.cast = now.cast.filter(n => n !== bot.nick).concat(pickCast(BOTS.length).find(n => !now.cast.includes(n)) || []);
+    const now = this.scene() || s;
+    if (ok) { now.turns--; now.opening = false; now.fails = 0; if (now.ask?.id === s.ask?.id) now.ask = null; }
+    else if (!late) {
+      now.fails = (now.fails || 0) + 1;
+      if (now.ask) now.ask.to = null; // the one they asked cannot answer: someone else does
+      if (now.cast.length > 1) now.cast = now.cast.filter(n => n !== bot.nick).concat(pickCast(BOTS.length).find(n => n !== bot.nick && !now.cast.includes(n)) || []);
+    }
     if (now.turns <= 0 || now.fails >= 3 || error === "quota") return this.scene(null);
     this.scene(now);
     if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now() + between(now.person || !ok ? BOT_RULES.answerGapMs : BOT_RULES.lineGapMs));
