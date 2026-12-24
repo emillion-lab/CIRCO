@@ -12,7 +12,7 @@ const RULES = {
   roomIdleMs: 24 * 3600e3, maxCustomRooms: 60,
   voiceMaxBytes: 700000, voiceMaxSec: 60, voiceGapMs: 4000
 };
-const SITE = "https://emillion-lab.github.io/CIRCO/";
+const SITE = "https://circo.chat/";
 const VOICE_TYPES = ["audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/aac", "audio/x-m4a"];
 // official rooms; false = behind the curtain
 const OFFICIAL = { sofia: true, plovdiv: true, london: true, global: true, night: true, dating: false, confessions: false, random: true, music: true, tech: true };
