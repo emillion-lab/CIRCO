@@ -1,0 +1,34 @@
+name: apply-patch
+
+# Applies patches/*.patch in name order, checks the scripts parse, commits, removes the patches.
+# Manual only: upload the patch first, then run this.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: |
+          set -e
+          for p in $(ls patches/*.patch | sort); do git apply --check "$p"; git apply "$p"; done
+          git rm -q patches/*.patch
+          for f in worker/src/*.js; do cp "$f" /tmp/check.mjs; node --check /tmp/check.mjs; done
+          node -e "const h=require('fs').readFileSync('index.html','utf8');for(const m of h.matchAll(/<script>([\s\S]*?)<\/script>/g))new Function(m[1]);console.log('page ok')"
+          git config user.name "ci"
+          git config user.email "ci@emillion-lab"
+          git add -A
+          git commit -m "Apply patches"
+          git push
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST "repos/${{ github.repository }}/pages/builds" || true
