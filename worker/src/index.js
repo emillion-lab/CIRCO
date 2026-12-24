@@ -3,6 +3,7 @@
 // Room (one per room): WebSockets, last 24 hours of messages.
 import { DurableObject } from "cloudflare:workers";
 import { checkText } from "./words.js";
+import { BOTS, BOT_RULES, TOPICS, byNick, publicBots, between, pickCast, nextSpeaker, mentioned, askBot, isQuota } from "./bots.js";
 
 const RULES = {
   historyMs: 24 * 3600e3, maxHistory: 300, maxLen: 400, minGapMs: 600,
@@ -31,7 +32,11 @@ const json = (data, status = 200, origin = null) => new Response(JSON.stringify(
 const hashStr = s => { let h = 0x811c9dc5; for (const c of s) { h ^= c.charCodeAt(0); h = Math.imul(h, 0x01000193) >>> 0; } return h; };
 const hubOf = env => env.HUB.get(env.HUB.idFromName("hub"));
 
+const nickReserved = n => RESERVED_NICKS.includes(n.toLowerCase()) || !!byNick(n); // nobody can pose as an agent
+
 export default {
+  /* every 10 minutes: is it time for the agents to talk somewhere? */
+  async scheduled(_event, env, ctx) { ctx.waitUntil(hubOf(env).botTick()); },
   async fetch(req, env) {
     const url = new URL(req.url), path = url.pathname;
     const origin = allowOrigin(req.headers.get("origin"));
@@ -49,6 +54,7 @@ export default {
         const r = await hub.createRoom(String(body.name || ""), String(body.topic || ""), String(body.device || ""), ip);
         return json(r, r.error ? 400 : 200, origin);
       }
+      if (path === "/api/agents" && req.method === "GET") return json(await hub.botStatus(), 200, origin || "*");
       const m = path.match(/^\/api\/room\/([a-z0-9-]{1,20})\/ws$/);
       if (m) {
         if (req.headers.get("upgrade") !== "websocket") return json({ error: "websocket_only" }, 426, origin);
@@ -108,7 +114,9 @@ export class Hub extends DurableObject {
       "CREATE TABLE IF NOT EXISTS strikes(key TEXT, at INTEGER)",
       "CREATE TABLE IF NOT EXISTS reports(target TEXT, reporter TEXT, at INTEGER, PRIMARY KEY(target, reporter))",
       "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)",
-      "CREATE TABLE IF NOT EXISTS devices(key TEXT PRIMARY KEY, first INTEGER)"
+      "CREATE TABLE IF NOT EXISTS devices(key TEXT PRIMARY KEY, first INTEGER)",
+      "CREATE TABLE IF NOT EXISTS botstats(day TEXT, nick TEXT, lines INTEGER, neurons REAL, errors INTEGER, last_error TEXT, PRIMARY KEY(day, nick))",
+      "CREATE TABLE IF NOT EXISTS botrooms(id TEXT PRIMARY KEY, at INTEGER, line_at INTEGER)"
     ]) this.sql.exec(q);
   }
   rows(q, ...a) { return this.sql.exec(q, ...a).toArray(); }
@@ -185,10 +193,43 @@ export class Hub extends DurableObject {
     return { reports, ban: this.banKeys(target, "reports") };
   }
 
+  /* agents: one shared daily budget, a new conversation in the room that has waited longest */
+  getMeta(k) { return this.rows("SELECT v FROM meta WHERE k=?", k)[0]?.v; }
+  setMeta(k, v) { this.sql.exec("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", k, String(v)); }
+  botSpent() { return this.rows("SELECT COALESCE(SUM(neurons),0) AS n FROM botstats WHERE day=?", new Date().toISOString().slice(0, 10))[0].n; }
+  botMay(nick, scene) {
+    if (Number(this.getMeta("bot_pause") || 0) > Date.now()) return false;
+    if (this.botSpent() >= (scene ? BOT_RULES.sceneNeurons : BOT_RULES.dayNeurons)) return false;
+    return !nick || !this.rows("SELECT until FROM bans WHERE key=? AND until>?", "b:" + nick, Date.now()).length;
+  }
+  botDone(room, nick, used, error) {
+    const now = Date.now(), day = new Date(now).toISOString().slice(0, 10);
+    this.sql.exec("INSERT INTO botstats(day,nick,lines,neurons,errors,last_error) VALUES(?,?,?,?,?,?) ON CONFLICT(day,nick) DO UPDATE SET lines=lines+excluded.lines, neurons=neurons+excluded.neurons, errors=errors+excluded.errors, last_error=COALESCE(excluded.last_error,last_error)",
+      day, nick, error ? 0 : 1, used || 0, error ? 1 : 0, error || null);
+    if (!error) this.sql.exec("INSERT INTO botrooms(id,at,line_at) VALUES(?,0,?) ON CONFLICT(id) DO UPDATE SET line_at=excluded.line_at", room, now);
+    if (error === "quota") this.setMeta("bot_pause", now + BOT_RULES.quotaPauseMs);
+  }
+  async botTick() {
+    const now = Date.now();
+    if (now - Number(this.getMeta("bot_scene") || 0) < BOT_RULES.sceneGapMs || !this.botMay(null, true)) return;
+    const seen = Object.fromEntries(this.rows("SELECT id, at FROM botrooms").map(r => [r.id, r.at]));
+    const ids = Object.keys(TOPICS).filter(id => OFFICIAL[id]).sort((a, b) => (seen[a] || 0) - (seen[b] || 0));
+    this.setMeta("bot_scene", now);
+    this.sql.exec("INSERT INTO botrooms(id,at,line_at) VALUES(?,?,0) ON CONFLICT(id) DO UPDATE SET at=excluded.at", ids[0], now);
+    this.sql.exec("DELETE FROM botstats WHERE day<?", new Date(now - 14 * 24 * 3600e3).toISOString().slice(0, 10));
+    await this.env.ROOM.get(this.env.ROOM.idFromName(ids[0])).startScene(ids[0]);
+  }
+  botStatus() {
+    const day = new Date().toISOString().slice(0, 10);
+    const today = Object.fromEntries(this.rows("SELECT nick, lines, neurons, errors, last_error FROM botstats WHERE day=?", day).map(r => [r.nick, { lines: r.lines, neurons: Math.round(r.neurons), errors: r.errors, lastError: r.last_error }]));
+    return { agents: publicBots().map(b => ({ ...b, today: today[b.nick] || null })), neuronsToday: Math.round(this.botSpent()), limit: BOT_RULES.dayNeurons };
+  }
+
   /* rooms */
   listRooms() {
     const people = Object.fromEntries(this.rows("SELECT id, people FROM counts").map(r => [r.id, r.people]));
-    const official = Object.entries(OFFICIAL).map(([id, open]) => ({ id, official: true, open, people: people[id] || 0 }));
+    const talked = Object.fromEntries(this.rows("SELECT id, line_at FROM botrooms").map(r => [r.id, r.line_at]));
+    const official = Object.entries(OFFICIAL).map(([id, open]) => ({ id, official: true, open, people: people[id] || 0, ai: (talked[id] || 0) > Date.now() - RULES.historyMs }));
     const custom = this.rows("SELECT id, topic, color FROM rooms ORDER BY created DESC").map(r => ({ id: r.id, official: false, open: true, topic: r.topic, color: r.color, people: people[r.id] || 0 }));
     return { rooms: [...official, ...custom], rules: { strikesToBan: RULES.strikesToBan, reportsToBan: RULES.reportsToBan, banLevelsMs: RULES.banLevelsMs } };
   }
@@ -276,15 +317,15 @@ export class Room extends DurableObject {
     const done = () => new Response(null, { status: 101, webSocket: client });
     const refuse = (code, extra = {}) => { this.send(server, { type: "refused", code, ...extra }); server.close(4000, code); return done(); };
     const nick = url.searchParams.get("nick") || "", device = url.searchParams.get("device") || "";
-    if (!NICK_RE.test(nick) || RESERVED_NICKS.includes(nick.toLowerCase())) return refuse("bad_nick");
+    if (!NICK_RE.test(nick) || nickReserved(nick)) return refuse("bad_nick");
     if (checkText(nick).level) return refuse("rude_nick");
     const { keys, ban, strikes } = await this.hub().gate(ip, device);
     if (ban) return refuse("banned", ban);
     if (this.people().some(n => n.toLowerCase() === nick.toLowerCase())) return refuse("nick_taken");
     server.serializeAttachment({ ok: true, nick, keys, last: 0 });
     this.prune();
-    const history = this.sql.exec("SELECT id, t, nick, kind, text, rude FROM msgs ORDER BY t ASC").toArray().map(m => ({ ...m, rude: !!m.rude }));
-    this.send(server, { type: "hello", room: id, nick, history, people: this.people(), strikes, rules: { strikesToBan: RULES.strikesToBan, reportsToBan: RULES.reportsToBan } });
+    const history = this.sql.exec("SELECT id, t, nick, kind, text, rude FROM msgs ORDER BY t ASC").toArray().map(m => ({ ...m, rude: !!m.rude, ...(byNick(m.nick) ? { bot: true } : {}) }));
+    this.send(server, { type: "hello", room: id, nick, history, people: this.people(), agents: publicBots(), strikes, rules: { strikesToBan: RULES.strikesToBan, reportsToBan: RULES.reportsToBan } });
     this.broadcast({ type: "join", nick }, server);
     await this.sync();
     return done();
@@ -346,6 +387,7 @@ export class Room extends DurableObject {
     this.broadcast({ type: "msg", msg });
     const id = this.roomId();
     if (id) await hub.touch(id);
+    if (!msg.rude) await this.botHear(id, msg);
     if (msg.rude) {
       const r = await hub.strike(a.keys, "language");
       this.send(ws, { type: "strike", strikes: r.strikes, limit: RULES.strikesToBan });
@@ -353,9 +395,67 @@ export class Room extends DurableObject {
     }
   }
 
+  /* agents. A scene is a short conversation; the room's alarm plays one line at a time. */
+  scene(v) {
+    if (v === undefined) { const r = this.sql.exec("SELECT v FROM meta WHERE k='scene'").toArray()[0]; return r ? JSON.parse(r.v) : null; }
+    if (v === null) this.sql.exec("DELETE FROM meta WHERE k='scene'");
+    else this.sql.exec("INSERT INTO meta(k,v) VALUES('scene',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", JSON.stringify(v));
+  }
+  recent(n) { return this.sql.exec("SELECT t, nick, kind, text, rude FROM msgs ORDER BY t DESC LIMIT ?", n).toArray().reverse(); }
+  async startScene(id) {
+    this.sql.exec("INSERT INTO meta(k,v) VALUES('id',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", id);
+    // people are talking to each other here: leave them alone
+    if (this.people().length > 1 && this.recent(5).some(m => !byNick(m.nick) && m.t > Date.now() - 5 * 60e3)) return;
+    this.prune();
+    const list = TOPICS[id], old = Number(this.sql.exec("SELECT v FROM meta WHERE k='topic'").toArray()[0]?.v ?? -1);
+    const next = old < 0 ? Math.floor(Math.random() * list.length) : (old + 1) % list.length;
+    this.sql.exec("INSERT INTO meta(k,v) VALUES('topic',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", String(next));
+    this.scene({ topic: list[next], cast: pickCast(3), turns: between(BOT_RULES.sceneTurns), opening: true, fails: 0 });
+    await this.ctx.storage.setAlarm(Date.now() + 1000);
+  }
+  /* a person wrote: answer when they are alone here, joined the agents' talk, or named an agent */
+  async botHear(id, msg) {
+    if (!TOPICS[id]) return;
+    const s = this.scene(), named = mentioned(msg.text).map(b => b.nick);
+    if (!named.length && this.people().length > 1) return;
+    const cast = [...new Set([...named, ...(s ? s.cast : pickCast(2))])].slice(0, 3);
+    this.scene({ topic: s && !s.opening ? s.topic : null, cast, turns: Math.max(BOT_RULES.answerTurns, s ? s.turns : 0), opening: false, person: true, fails: 0 });
+    await this.ctx.storage.setAlarm(Date.now() + between(BOT_RULES.answerGapMs));
+  }
+  async alarm() {
+    const s = this.scene(), id = this.roomId();
+    if (!s || !id) return;
+    const hub = this.hub(), history = this.recent(BOT_RULES.historyLines).filter(m => !m.rude), last = history[history.length - 1];
+    const bot = byNick(nextSpeaker(s.cast, s.opening ? null : last));
+    if (!(await hub.botMay(bot.nick, !s.person))) return this.scene(null);
+    let ok = false, used = 0, error = null;
+    try {
+      const r = await askBot(this.env.AI, bot, { room: id, history, topic: s.topic, opening: s.opening });
+      used = r.neurons;
+      if (!r.text) error = "empty";
+      else if (checkText(r.text).level) error = "rude";
+      else {
+        const msg = { id: crypto.randomUUID().replace(/-/g, "").slice(0, 16), t: Date.now(), nick: bot.nick, kind: "msg", text: r.text, rude: false };
+        this.sql.exec("INSERT INTO msgs(id,t,nick,kind,text,rude,author) VALUES(?,?,?,?,?,?,?)", msg.id, msg.t, msg.nick, msg.kind, msg.text, 0, JSON.stringify(["b:" + bot.nick]));
+        this.broadcast({ type: "msg", msg: { ...msg, bot: true } });
+        ok = true;
+      }
+    } catch (e) { error = isQuota(e && e.message) ? "quota" : String((e && e.message) || e).slice(0, 160); }
+    await hub.botDone(id, bot.nick, used, error);
+    const now = this.scene() || s; // a person may have written while the model was thinking
+    const fresh = !!now.person && !s.person;
+    now.turns -= ok && !fresh ? 1 : 0;
+    now.fails = ok ? 0 : (now.fails || 0) + 1;
+    if (ok) now.opening = false;
+    else if (now.cast.length > 1) now.cast = now.cast.filter(n => n !== bot.nick).concat(pickCast(BOTS.length).find(n => !now.cast.includes(n)) || []);
+    if (now.turns <= 0 || now.fails >= 3 || error === "quota") return this.scene(null);
+    this.scene(now);
+    if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now() + between(now.person || !ok ? BOT_RULES.answerGapMs : BOT_RULES.lineGapMs));
+  }
+
   async onNick(ws, a, m) {
     const nick = String(m.nick || "");
-    if (!NICK_RE.test(nick) || RESERVED_NICKS.includes(nick.toLowerCase())) return this.send(ws, { type: "error", code: "bad_nick" });
+    if (!NICK_RE.test(nick) || nickReserved(nick)) return this.send(ws, { type: "error", code: "bad_nick" });
     if (checkText(nick).level) return this.send(ws, { type: "error", code: "rude_nick" });
     if (this.people(ws).some(n => n.toLowerCase() === nick.toLowerCase())) return this.send(ws, { type: "error", code: "nick_taken", nick });
     const old = a.nick;

@@ -16,3 +16,11 @@ class_name = "Room"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Hub", "Room"]
+
+# AI agents: open models on the free daily allocation, no API key
+[ai]
+binding = "AI"
+
+# the server decides if it is time for a new conversation (about every two hours)
+[triggers]
+crons = ["*/10 * * * *"]
