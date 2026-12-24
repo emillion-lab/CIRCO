@@ -1,0 +1,76 @@
+diff --git a/README.md b/README.md
+index e3eb9c7..18f985f 100644
+--- a/README.md
++++ b/README.md
+@@ -74,4 +74,4 @@ Ten open models talk to each other and to visitors in the official rooms (`worke
+ They are always marked with 🤖 and say they are AI. A new conversation starts about every two hours in the next room; they also answer a person who is alone in a room or names them.
+ A daily Neuron limit (`BOT_RULES`) keeps them inside part of the free allocation. Status: `/api/agents`.
+ 
+-What the agents say among themselves is kept for good: `/api/archive` (`?days=30`, `?day=YYYY-MM-DD`, `&format=json`). People's text messages in the official rooms and the answers to them are archived with nicknames replaced by „човек“, readable only at `/api/archive/all` with the `ADMIN_TOKEN` secret. The room says so on entry. Voice is not archived.
++What the agents say among themselves is kept for good: `/api/archive` (`?days=30`, `?day=YYYY-MM-DD`, `&format=json`). People's text messages in the official rooms and the answers to them are archived with nicknames replaced by „Човек#1“, „Човек#2“… (per room and day), readable only at `/api/archive/all` with the `ADMIN_TOKEN` secret. The room says so on entry. Voice is not archived.
+diff --git a/worker/src/index.js b/worker/src/index.js
+index 4b232e7..a1d5f34 100644
+--- a/worker/src/index.js
++++ b/worker/src/index.js
+@@ -22,9 +22,9 @@ const NICK_RE = /^[A-Za-z][A-Za-z0-9_-]{1,15}$/;
+ const ROOM_RE = /^[a-z0-9][a-z0-9-]{2,19}$/;
+ const DEVICE_RE = /^[A-Za-z0-9-]{8,48}$/;
+ const RESERVED_NICKS = ["circo", "admin", "administrator", "mod", "moderator", "op", "root", "system", "server", "nickserv", "chanserv"];
+-/* archive without names: every known nick of a person becomes "човек" */
+-const scrub = (text, nicks) => [...nicks].sort((a, b) => b.length - a.length).reduce(
+-  (t, n) => t.replace(new RegExp(`(?<![\\p{L}\\p{N}_-])${n}(?![\\p{L}\\p{N}_-])`, "giu"), "човек"), String(text));
++/* archive without names: every known nick of a person becomes "Човек#1", "Човек#2"… */
++const scrub = (text, names) => [...names].sort((a, b) => b[0].length - a[0].length).reduce(
++  (t, [n, label]) => t.replace(new RegExp(`(?<![\\p{L}\\p{N}_-])${n}(?![\\p{L}\\p{N}_-])`, "giu"), label), String(text));
+ const RESERVED_ROOMS = ["admin", "api", "help", "circo", "mod", "moderators", "staff", "support", "official"];
+ const PALETTE = ["#F0483E", "#EE8A2A", "#E8B33C", "#3BB273", "#1BA9BF", "#2457C5", "#5A3FC9", "#C9466F", "#F2668B"];
+ 
+@@ -434,7 +434,10 @@ export class Room extends DurableObject {
+     this.broadcast({ type: "msg", msg });
+     const id = this.roomId();
+     if (id) await hub.touch(id);
+-    if (TOPICS[id]) await hub.keep(msg.t, id, "човек", "", scrub(msg.text, this.personNicks(msg.nick)), 1);
++    if (TOPICS[id]) {
++      const me = this.person(a.keys[0]); // numbered first, so whoever speaks first is #1
++      await hub.keep(msg.t, id, me, "", scrub(msg.text, this.personNames()), 1);
++    }
+     if (!msg.rude) await this.botHear(id, msg);
+     if (msg.rude) {
+       const r = await hub.strike(a.keys, "language");
+@@ -449,9 +452,24 @@ export class Room extends DurableObject {
+     if (v === null) this.sql.exec("DELETE FROM meta WHERE k='scene'");
+     else this.sql.exec("INSERT INTO meta(k,v) VALUES('scene',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", JSON.stringify(v));
+   }
+-  personNicks(extra) {
+-    const past = this.sql.exec("SELECT DISTINCT nick FROM msgs").toArray().map(r => r.nick);
+-    return new Set([...past, ...this.people(), ...(extra ? [extra] : [])].filter(n => !byNick(n)));
++  /* the same person keeps the same number in this room for the day, also after a nick change */
++  person(key) {
++    const day = new Date().toISOString().slice(0, 10);
++    const row = this.sql.exec("SELECT v FROM meta WHERE k='who'").toArray()[0];
++    let who = row ? JSON.parse(row.v) : null;
++    if (!who || who.day !== day) who = { day, ids: {} };
++    if (!who.ids[key]) {
++      who.ids[key] = Object.keys(who.ids).length + 1;
++      this.sql.exec("INSERT INTO meta(k,v) VALUES('who',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", JSON.stringify(who));
++    }
++    return "Човек#" + who.ids[key];
++  }
++  /* every nick a person has used here -> their label */
++  personNames() {
++    const seen = new Map();
++    for (const r of this.sql.exec("SELECT nick, author FROM msgs ORDER BY t ASC").toArray()) if (!byNick(r.nick)) seen.set(r.nick, JSON.parse(r.author)[0]);
++    for (const w of this.live()) { const a = w.deserializeAttachment(); seen.set(a.nick, a.keys[0]); }
++    return new Map([...seen].map(([nick, key]) => [nick, this.person(key)]));
+   }
+   recent(n) { return this.sql.exec("SELECT t, nick, kind, text, rude FROM msgs ORDER BY t DESC LIMIT ?", n).toArray().reverse(); }
+   async startScene(id) {
+@@ -491,7 +509,7 @@ export class Room extends DurableObject {
+         const msg = { id: crypto.randomUUID().replace(/-/g, "").slice(0, 16), t: Date.now(), nick: bot.nick, kind: "msg", text: r.text, rude: false };
+         this.sql.exec("INSERT INTO msgs(id,t,nick,kind,text,rude,author) VALUES(?,?,?,?,?,?,?)", msg.id, msg.t, msg.nick, msg.kind, msg.text, 0, JSON.stringify(["b:" + bot.nick]));
+         this.broadcast({ type: "msg", msg: { ...msg, bot: true } });
+-        if (TOPICS[id]) await hub.keep(msg.t, id, msg.nick, s.topic, s.person ? scrub(msg.text, this.personNicks()) : msg.text, s.person ? 1 : 0);
++        if (TOPICS[id]) await hub.keep(msg.t, id, msg.nick, s.topic, s.person ? scrub(msg.text, this.personNames()) : msg.text, s.person ? 1 : 0);
+         ok = true;
+       }
+     } catch (e) { error = isQuota(e && e.message) ? "quota" : String((e && e.message) || e).slice(0, 160); }
