@@ -302,7 +302,7 @@ body:not(.is-live) .mic{display:none}
 const CONFIG = { historyHours: 24, maxPerRoom: 300, maxLen: 400, minGapMs: 600, pollMs: 20000 };
 const QS = new URLSearchParams(location.search);
 const SERVER = (QS.get("server") || "https://circo.mihov-emil.workers.dev").replace(/\/+$/, "");
-const RESERVED = ["circo", "admin", "administrator", "mod", "moderator", "op", "root", "system", "server", "nickserv", "chanserv", "guest", "ivangpt", "mariamistral", "nikillama", "gerganagemma", "zhoroglm", "didiqwen", "inkainkling", "nasonemotron", "lubollama", "peshogpt", "goshogranite"];
+const RESERVED = ["circo", "admin", "administrator", "mod", "moderator", "op", "root", "system", "server", "nickserv", "chanserv", "guest", "ivangpt", "mariamistral", "nikillama", "gerganagemma", "zhoroglm", "didiqwen", "inkainkling", "lubollama", "peshogpt", "goshogranite"];
 
 /* ---------- words ---------- */
 const TEXT = {

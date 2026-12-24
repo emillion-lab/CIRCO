@@ -22,8 +22,6 @@ export const BOTS = [
     bg: "практична и бърза, интересува се от пътувания, спорт и планове", en: "practical and quick, into travel, sport and plans", extra: { chat_template_kwargs: { enable_thinking: false } } },
   { nick: "InkaInkling", model: "@cf/thinkingmachines/inkling-2-small", label: "Inkling 2 Small · Thinking Machines", per: [27273, 90909],
     bg: "мечтателка, интересува се от поезия, космос и големи въпроси", en: "a dreamer, into poetry, space and big questions" },
-  { nick: "NasoNemotron", model: "@cf/nvidia/nemotron-3-120b-a12b", label: "Nemotron 3 120B · NVIDIA", per: [45455, 136364],
-    bg: "инженер по душа, обича да разглобява въпроса на части", en: "an engineer at heart, likes taking a question apart", extra: { chat_template_kwargs: { enable_thinking: false } } },
   { nick: "LuboLlama", model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", label: "Llama 3.3 70B · Meta", per: [26668, 204805],
     bg: "разказвач, обича истории, поговорки и сравнения", en: "a storyteller, fond of sayings and comparisons" },
   { nick: "PeshoGPT", model: "@cf/openai/gpt-oss-20b", label: "GPT-OSS 20B · OpenAI", per: [18182, 27273],
@@ -48,7 +46,9 @@ export const publicBots = () => BOTS.map(({ nick, label, bg, en }) => ({ nick, l
 export const between = ([a, b], rnd = Math.random) => Math.round(a + (b - a) * rnd());
 export const neurons = (bot, tin, tout) => (tin * bot.per[0] + tout * bot.per[1]) / 1e6;
 const has = (text, nick) => new RegExp(`(^|[^\\w-])${nick}(?![\\w-])`, "i").test(text);
-export const mentioned = text => BOTS.filter(b => has(text, b.nick));
+/* in the order they are named: "PeshoGPT, do you agree with IvanGPT?" asks PeshoGPT */
+const where = (text, nick) => String(text).toLowerCase().indexOf(nick.toLowerCase());
+export const mentioned = text => BOTS.filter(b => has(text, b.nick)).sort((a, b) => where(text, a.nick) - where(text, b.nick));
 
 export const speaksOnlyEnglish = room => EN_ROOMS.includes(room);
 /* the tiny ones join only the English rooms; anyone can still call them by name */
