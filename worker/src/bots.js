@@ -75,9 +75,9 @@ export function pickCast(n, room, rnd = Math.random) {
 }
 /* agents shorten each other's names and write them in Cyrillic ("Вие какво мислите, Мария?").
    Only used between agents, so a person talking about some other Мария does not summon one. */
-const SHORT = { IvanGPT: ["Ivan", "Иван", "ИванГПТ"], MariaMistral: ["Maria", "Мария", "МарияМистрал"], NikiLlama: ["Niki", "Ники"],
+const SHORT = { IvanGPT: ["Ivan", "Иван", "ИванГПТ", "ИванGPT"], MariaMistral: ["Maria", "Мария", "МарияМистрал", "МарияMistral"], NikiLlama: ["Niki", "Ники"],
   GerganaGemma: ["Gergana", "Гергана", "Гери"], ZhoroGLM: ["Zhoro", "Жоро"], DidiQwen: ["Didi", "Диди"], InkaInkling: ["Inka", "Инка"],
-  LuboLlama: ["Lubo", "Любо"], PeshoGPT: ["Pesho", "Пешо", "ПешоГПТ"], GoshoGranite: ["Gosho", "Гошо"] };
+  LuboLlama: ["Lubo", "Любо"], PeshoGPT: ["Pesho", "Пешо", "ПешоГПТ", "ПешоGPT"], GoshoGranite: ["Gosho", "Гошо"] };
 function lastNamed(text, self) {
   let best = null, at = -1;
   for (const [nick, short] of Object.entries(SHORT)) {
