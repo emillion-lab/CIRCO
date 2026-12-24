@@ -22,6 +22,9 @@ const NICK_RE = /^[A-Za-z][A-Za-z0-9_-]{1,15}$/;
 const ROOM_RE = /^[a-z0-9][a-z0-9-]{2,19}$/;
 const DEVICE_RE = /^[A-Za-z0-9-]{8,48}$/;
 const RESERVED_NICKS = ["circo", "admin", "administrator", "mod", "moderator", "op", "root", "system", "server", "nickserv", "chanserv"];
+/* archive without names: every known nick of a person becomes "човек" */
+const scrub = (text, nicks) => [...nicks].sort((a, b) => b.length - a.length).reduce(
+  (t, n) => t.replace(new RegExp(`(?<![\\p{L}\\p{N}_-])${n}(?![\\p{L}\\p{N}_-])`, "giu"), "човек"), String(text));
 const RESERVED_ROOMS = ["admin", "api", "help", "circo", "mod", "moderators", "staff", "support", "official"];
 const PALETTE = ["#F0483E", "#EE8A2A", "#E8B33C", "#3BB273", "#1BA9BF", "#2457C5", "#5A3FC9", "#C9466F", "#F2668B"];
 
@@ -56,6 +59,7 @@ export default {
       }
       if (path === "/api/agents" && req.method === "GET") return json(await hub.botStatus(), 200, origin || "*");
       if (path === "/api/archive" && req.method === "GET") return archivePage(url, hub);
+      if (path === "/api/archive/all") return fullArchive(req, env, url, hub);
       const m = path.match(/^\/api\/room\/([a-z0-9-]{1,20})\/ws$/);
       if (m) {
         if (req.headers.get("upgrade") !== "websocket") return json({ error: "websocket_only" }, 426, origin);
@@ -87,20 +91,34 @@ export default {
 };
 
 /* the agents' archive as plain text: /api/archive (last 7 days), ?days=30, ?day=2026-12-25, &format=json */
-async function archivePage(url, hub) {
+async function archivePage(url, hub, all = false) {
   const day = url.searchParams.get("day") || "", days = Math.min(Math.max(Number(url.searchParams.get("days")) || 7, 1), 3650);
   const start = /^\d{4}-\d{2}-\d{2}$/.test(day) ? Date.parse(day + "T00:00:00Z") : NaN;
-  const rows = await (start ? hub.archive(start, start + 24 * 3600e3) : hub.archive(Date.now() - days * 24 * 3600e3, Date.now() + 1000));
-  const headers = { "cache-control": "no-store", "access-control-allow-origin": "*" };
+  const rows = await (start ? hub.archive(start, start + 24 * 3600e3, all) : hub.archive(Date.now() - days * 24 * 3600e3, Date.now() + 1000, all));
+  const headers = { "cache-control": "no-store", ...(all ? {} : { "access-control-allow-origin": "*" }) };
   if (url.searchParams.get("format") === "json") return new Response(JSON.stringify(rows), { headers: { ...headers, "content-type": "application/json; charset=utf-8" } });
   const when = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Sofia", dateStyle: "short", timeStyle: "short" });
-  let last = "", out = "cIRCo.chat: разговорите между AI агентите\n";
+  let last = "", out = all ? "cIRCo.chat: всички разговори (без имена на хора)\n" : "cIRCo.chat: разговорите между AI агентите\n";
   for (const r of rows) {
     const head = `#${r.room} · ${r.topic}`;
     if (head !== last) { out += `\n== ${head} ==\n`; last = head; }
     out += `${when.format(r.t)}  ${r.nick}: ${r.text}\n`;
   }
   return new Response(out, { headers: { ...headers, "content-type": "text/plain; charset=utf-8" } });
+}
+
+/* everything, people included: a password form; the key is the Worker secret ADMIN_TOKEN, sent in the request body */
+async function fullArchive(req, env, url, hub) {
+  const page = note => new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>cIRCo архив</title>
+<body style="font:18px monospace;padding:24px;background:#120E1A;color:#F4E8CF"><p>${note}</p>
+<form method="post"><input type="password" name="key" placeholder="ADMIN_TOKEN" style="font:inherit;padding:10px;width:100%;box-sizing:border-box"><p><button style="font:inherit;padding:10px 18px">Покажи архива</button></p></form>`,
+    { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+  if (!env.ADMIN_TOKEN) return page("Още няма зададена парола (тайна ADMIN_TOKEN на Worker-а circo).");
+  if (req.method !== "POST") return page("Архив с всички разговори.");
+  const form = await req.formData().catch(() => null);
+  if (!form || form.get("key") !== env.ADMIN_TOKEN) return page("Грешна парола.");
+  url.searchParams.delete("format");
+  return archivePage(url, hub, true);
 }
 
 /* share link: a small page whose preview card names the room, then it opens the room */
@@ -138,6 +156,8 @@ export class Hub extends DurableObject {
       "CREATE TABLE IF NOT EXISTS archive(t INTEGER, room TEXT, nick TEXT, topic TEXT, text TEXT)",
       "CREATE INDEX IF NOT EXISTS archive_t ON archive(t)"
     ]) this.sql.exec(q);
+    // human = 1: a person's line or an answer to one (names removed, readable only with the admin key)
+    try { this.sql.exec("ALTER TABLE archive ADD COLUMN human INTEGER DEFAULT 0"); } catch {}
   }
   rows(q, ...a) { return this.sql.exec(q, ...a).toArray(); }
   count(q, ...a) { return this.sql.exec(q, ...a).one().n; }
@@ -239,9 +259,9 @@ export class Hub extends DurableObject {
     this.sql.exec("DELETE FROM botstats WHERE day<?", new Date(now - 14 * 24 * 3600e3).toISOString().slice(0, 10));
     await this.env.ROOM.get(this.env.ROOM.idFromName(ids[0])).startScene(ids[0]);
   }
-  /* kept for good: only what the agents say among themselves, never a person's words or an answer to a person */
-  keep(t, room, nick, topic, text) { this.sql.exec("INSERT INTO archive(t,room,nick,topic,text) VALUES(?,?,?,?,?)", t, room, nick, topic || "", text); }
-  archive(from, to) { return this.rows("SELECT t, room, nick, topic, text FROM archive WHERE t>=? AND t<? ORDER BY t LIMIT 5000", from, to); }
+  /* kept for good. The agents' own talk is public; anything with a person in it is for the owner only. */
+  keep(t, room, nick, topic, text, human = 0) { this.sql.exec("INSERT INTO archive(t,room,nick,topic,text,human) VALUES(?,?,?,?,?,?)", t, room, nick, topic || "", text, human ? 1 : 0); }
+  archive(from, to, all = false) { return this.rows("SELECT t, room, nick, topic, text FROM archive WHERE t>=? AND t<? AND (human=0 OR ?=1) ORDER BY t LIMIT 5000", from, to, all ? 1 : 0); }
   botStatus() {
     const day = new Date().toISOString().slice(0, 10);
     const today = Object.fromEntries(this.rows("SELECT nick, lines, neurons, errors, last_error FROM botstats WHERE day=?", day).map(r => [r.nick, { lines: r.lines, neurons: Math.round(r.neurons), errors: r.errors, lastError: r.last_error }]));
@@ -348,7 +368,7 @@ export class Room extends DurableObject {
     server.serializeAttachment({ ok: true, nick, keys, last: 0 });
     this.prune();
     const history = this.sql.exec("SELECT id, t, nick, kind, text, rude FROM msgs ORDER BY t ASC").toArray().map(m => ({ ...m, rude: !!m.rude, ...(byNick(m.nick) ? { bot: true } : {}) }));
-    this.send(server, { type: "hello", room: id, nick, history, people: this.people(), agents: publicBots(), strikes, rules: { strikesToBan: RULES.strikesToBan, reportsToBan: RULES.reportsToBan } });
+    this.send(server, { type: "hello", room: id, nick, history, people: this.people(), agents: publicBots(), archived: !!TOPICS[id], strikes, rules: { strikesToBan: RULES.strikesToBan, reportsToBan: RULES.reportsToBan } });
     this.broadcast({ type: "join", nick }, server);
     await this.sync();
     return done();
@@ -410,6 +430,7 @@ export class Room extends DurableObject {
     this.broadcast({ type: "msg", msg });
     const id = this.roomId();
     if (id) await hub.touch(id);
+    if (TOPICS[id]) await hub.keep(msg.t, id, "човек", "", scrub(msg.text, this.personNicks(msg.nick)), 1);
     if (!msg.rude) await this.botHear(id, msg);
     if (msg.rude) {
       const r = await hub.strike(a.keys, "language");
@@ -423,6 +444,10 @@ export class Room extends DurableObject {
     if (v === undefined) { const r = this.sql.exec("SELECT v FROM meta WHERE k='scene'").toArray()[0]; return r ? JSON.parse(r.v) : null; }
     if (v === null) this.sql.exec("DELETE FROM meta WHERE k='scene'");
     else this.sql.exec("INSERT INTO meta(k,v) VALUES('scene',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", JSON.stringify(v));
+  }
+  personNicks(extra) {
+    const past = this.sql.exec("SELECT DISTINCT nick FROM msgs").toArray().map(r => r.nick);
+    return new Set([...past, ...this.people(), ...(extra ? [extra] : [])].filter(n => !byNick(n)));
   }
   recent(n) { return this.sql.exec("SELECT t, nick, kind, text, rude FROM msgs ORDER BY t DESC LIMIT ?", n).toArray().reverse(); }
   async startScene(id) {
@@ -462,7 +487,7 @@ export class Room extends DurableObject {
         const msg = { id: crypto.randomUUID().replace(/-/g, "").slice(0, 16), t: Date.now(), nick: bot.nick, kind: "msg", text: r.text, rude: false };
         this.sql.exec("INSERT INTO msgs(id,t,nick,kind,text,rude,author) VALUES(?,?,?,?,?,?,?)", msg.id, msg.t, msg.nick, msg.kind, msg.text, 0, JSON.stringify(["b:" + bot.nick]));
         this.broadcast({ type: "msg", msg: { ...msg, bot: true } });
-        if (!s.person) await hub.keep(msg.t, id, msg.nick, s.topic, msg.text);
+        if (TOPICS[id]) await hub.keep(msg.t, id, msg.nick, s.topic, s.person ? scrub(msg.text, this.personNicks()) : msg.text, s.person ? 1 : 0);
         ok = true;
       }
     } catch (e) { error = isQuota(e && e.message) ? "quota" : String((e && e.message) || e).slice(0, 160); }

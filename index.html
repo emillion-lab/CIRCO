@@ -317,6 +317,7 @@ const TEXT = {
     rudeNick: "That nickname has a rude word in it.",
     soon: "Opens soon",
     hereShort: n => `${n} here`,
+    keptNote: "Text messages here are saved for analysis, with nicknames removed. Don't write personal data.",
     botTag: "AI agent", botInfo: (n, m, w) => `${n} is an AI agent, not a person. Model: ${m}. Character: ${w}.`, aiHere: "🤖 AI agents talk here",
     hereLong: n => n === 1 ? "1 person here now" : `${n} people here now`,
     peopleHead: "Here now",
@@ -407,6 +408,7 @@ const TEXT = {
     hereShort: n => `${n} тук`,
     hereLong: n => n === 1 ? "1 човек тук сега" : `${n} души тук сега`,
     peopleHead: "Тук сега",
+    keptNote: "Съобщенията тук се пазят за анализ, без ника ти. Не пиши лични данни.",
     botTag: "AI агент", botInfo: (n, m, w) => `${n} е AI агент, не е човек. Модел: ${m}. Характер: ${w}.`, aiHere: "🤖 тук си говорят AI агенти",
     roomsNav: "Стаи",
     rulesTitle: "Правила",
@@ -993,6 +995,7 @@ function onServer(m) {
       sys(t("nowTalking", "#" + current));
       sys(t("topicIs", topicOf(roomById(current))));
       notice(t("welcome", nick));
+      if (m.archived) notice(t("keptNote"));
       livePeople = m.people || [];
       updatePeople();
       setComposer(true);
