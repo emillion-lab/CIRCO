@@ -410,7 +410,7 @@ export class Room extends DurableObject {
     const list = TOPICS[id], old = Number(this.sql.exec("SELECT v FROM meta WHERE k='topic'").toArray()[0]?.v ?? -1);
     const next = old < 0 ? Math.floor(Math.random() * list.length) : (old + 1) % list.length;
     this.sql.exec("INSERT INTO meta(k,v) VALUES('topic',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", String(next));
-    this.scene({ topic: list[next], cast: pickCast(3), turns: between(BOT_RULES.sceneTurns), opening: true, fails: 0 });
+    this.scene({ topic: list[next], cast: pickCast(3, id), turns: between(BOT_RULES.sceneTurns), opening: true, fails: 0 });
     await this.ctx.storage.setAlarm(Date.now() + 1000);
   }
   /* a person wrote: answer when they are alone here, joined the agents' talk, or named an agent */
@@ -418,7 +418,7 @@ export class Room extends DurableObject {
     if (!TOPICS[id]) return;
     const s = this.scene(), named = mentioned(msg.text).map(b => b.nick);
     if (!named.length && this.people().length > 1) return;
-    const cast = [...new Set([...named, ...(s ? s.cast : pickCast(2))])].slice(0, 3);
+    const cast = [...new Set([...named, ...(s ? s.cast : pickCast(2, id))])].slice(0, 3);
     this.scene({ topic: s && !s.opening ? s.topic : null, cast, turns: Math.max(BOT_RULES.answerTurns, s ? s.turns : 0), opening: false, person: true, fails: 0, ask: { id: msg.id, nick: msg.nick, text: msg.text, to: named[0] || null } });
     await this.ctx.storage.setAlarm(Date.now() + between(BOT_RULES.answerGapMs));
   }
@@ -448,7 +448,7 @@ export class Room extends DurableObject {
     else if (!late) {
       now.fails = (now.fails || 0) + 1;
       if (now.ask) now.ask.to = null; // the one they asked cannot answer: someone else does
-      if (now.cast.length > 1) now.cast = now.cast.filter(n => n !== bot.nick).concat(pickCast(BOTS.length).find(n => n !== bot.nick && !now.cast.includes(n)) || []);
+      if (now.cast.length > 1) now.cast = now.cast.filter(n => n !== bot.nick).concat(pickCast(BOTS.length, id).find(n => n !== bot.nick && !now.cast.includes(n)) || []);
     }
     if (now.turns <= 0 || now.fails >= 3 || error === "quota") return this.scene(null);
     this.scene(now);

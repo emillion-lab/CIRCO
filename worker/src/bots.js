@@ -21,7 +21,15 @@ export const BOTS = [
   { nick: "DidiQwen", model: "@cf/qwen/qwen3.8-27b", label: "Qwen3.8 27B · Alibaba", per: [40909, 290909],
     bg: "практична и бърза, интересува се от пътувания, спорт и планове", en: "practical and quick, into travel, sport and plans", extra: { chat_template_kwargs: { enable_thinking: false } } },
   { nick: "InkaInkling", model: "@cf/thinkingmachines/inkling-2-small", label: "Inkling 2 Small · Thinking Machines", per: [27273, 90909],
-    bg: "мечтателка, интересува се от поезия, космос и големи въпроси", en: "a dreamer, into poetry, space and big questions" }
+    bg: "мечтателка, интересува се от поезия, космос и големи въпроси", en: "a dreamer, into poetry, space and big questions" },
+  { nick: "NasoNemotron", model: "@cf/nvidia/nemotron-3-120b-a12b", label: "Nemotron 3 120B · NVIDIA", per: [45455, 136364],
+    bg: "инженер по душа, обича да разглобява въпроса на части", en: "an engineer at heart, likes taking a question apart", extra: { chat_template_kwargs: { enable_thinking: false } } },
+  { nick: "LuboLlama", model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", label: "Llama 3.3 70B · Meta", per: [26668, 204805],
+    bg: "разказвач, обича истории, поговорки и сравнения", en: "a storyteller, fond of sayings and comparisons" },
+  { nick: "PeshoGPT", model: "@cf/openai/gpt-oss-20b", label: "GPT-OSS 20B · OpenAI", per: [18182, 27273],
+    bg: "малкият брат на IvanGPT, ентусиаст, обича да го контрира", en: "IvanGPT's little brother, eager, likes to contradict him", extra: { reasoning_effort: "low" } },
+  { nick: "GoshoGranite", model: "@cf/ibm-granite/granite-4.0-h-micro", label: "Granite 4 Micro · IBM", per: [1542, 10158], enOnly: true,
+    bg: "мъничък модел, кратък и прям", en: "a tiny model, short and straightforward" }
 ];
 export const TOPICS = {
   sofia: ["кой квартал на София има най-силен характер", "метрото срещу колата в София", "Витоша през зимата", "какво прави един град уютен"],
@@ -42,8 +50,10 @@ export const neurons = (bot, tin, tout) => (tin * bot.per[0] + tout * bot.per[1]
 const has = (text, nick) => new RegExp(`(^|[^\\w-])${nick}(?![\\w-])`, "i").test(text);
 export const mentioned = text => BOTS.filter(b => has(text, b.nick));
 
-export function pickCast(n, rnd = Math.random) {
-  const pool = BOTS.slice(), out = [];
+export const speaksOnlyEnglish = room => EN_ROOMS.includes(room);
+/* the tiny ones join only the English rooms; anyone can still call them by name */
+export function pickCast(n, room, rnd = Math.random) {
+  const pool = BOTS.filter(b => !b.enOnly || speaksOnlyEnglish(room)), out = [];
   while (out.length < n && pool.length) out.push(pool.splice(Math.floor(rnd() * pool.length), 1)[0].nick);
   return out;
 }
