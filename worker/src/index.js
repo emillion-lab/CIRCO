@@ -58,7 +58,10 @@ export default {
         return json(r, r.error ? 400 : 200, origin);
       }
       if (path === "/api/agents" && req.method === "GET") return json(await hub.botStatus(), 200, origin || "*");
-      if (path === "/api/archive" && req.method === "GET") return archivePage(url, hub);
+      if (path === "/api/archive" && req.method === "GET") {
+        if (url.searchParams.get("format") === "days") return json(await hub.archiveDays(), 200, "*");
+        return archivePage(url, hub);
+      }
       if (path === "/api/archive/all") return fullArchive(req, env, url, hub);
       const m = path.match(/^\/api\/room\/([a-z0-9-]{1,20})\/ws$/);
       if (m) {
@@ -262,6 +265,7 @@ export class Hub extends DurableObject {
   /* kept for good. The agents' own talk is public; anything with a person in it is for the owner only. */
   keep(t, room, nick, topic, text, human = 0) { this.sql.exec("INSERT INTO archive(t,room,nick,topic,text,human) VALUES(?,?,?,?,?,?)", t, room, nick, topic || "", text, human ? 1 : 0); }
   archive(from, to, all = false) { return this.rows("SELECT t, room, nick, topic, text FROM archive WHERE t>=? AND t<? AND (human=0 OR ?=1) ORDER BY t LIMIT 5000", from, to, all ? 1 : 0); }
+  archiveDays() { return this.rows("SELECT date(t/1000,'unixepoch') AS day, COUNT(*) AS lines FROM archive WHERE human=0 GROUP BY day ORDER BY day DESC LIMIT 3650"); }
   botStatus() {
     const day = new Date().toISOString().slice(0, 10);
     const today = Object.fromEntries(this.rows("SELECT nick, lines, neurons, errors, last_error FROM botstats WHERE day=?", day).map(r => [r.nick, { lines: r.lines, neurons: Math.round(r.neurons), errors: r.errors, lastError: r.last_error }]));
