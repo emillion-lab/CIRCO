@@ -4,6 +4,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { checkText } from "./words.js";
 import { BOTS, BOT_RULES, TOPICS, byNick, publicBots, between, pickCast, nextSpeaker, mentioned, askBot, isQuota } from "./bots.js";
+import { TRIAL, TASKS, runTrial, isRight, said } from "./trials.js";
 
 const RULES = {
   historyMs: 24 * 3600e3, maxHistory: 300, maxLen: 400, minGapMs: 600,
@@ -39,7 +40,7 @@ const nickReserved = n => RESERVED_NICKS.includes(n.toLowerCase()) || !!byNick(n
 
 export default {
   /* every 10 minutes: is it time for the agents to talk somewhere? */
-  async scheduled(_event, env, ctx) { ctx.waitUntil(hubOf(env).botTick()); },
+  async scheduled(_event, env, ctx) { ctx.waitUntil((async () => { const hub = hubOf(env); await hub.botTick(); await hub.trialTick(); })()); },
   async fetch(req, env) {
     const url = new URL(req.url), path = url.pathname;
     const origin = allowOrigin(req.headers.get("origin"));
@@ -62,6 +63,7 @@ export default {
         if (url.searchParams.get("format") === "days") return json(await hub.archiveDays(), 200, "*");
         return archivePage(url, hub);
       }
+      if (path === "/api/trials" && req.method === "GET") return json(await hub.trials(), 200, "*");
       if (path === "/api/archive/all") return fullArchive(req, env, url, hub);
       const m = path.match(/^\/api\/room\/([a-z0-9-]{1,20})\/ws$/);
       if (m) {
@@ -157,7 +159,9 @@ export class Hub extends DurableObject {
       "CREATE TABLE IF NOT EXISTS botstats(day TEXT, nick TEXT, lines INTEGER, neurons REAL, errors INTEGER, last_error TEXT, PRIMARY KEY(day, nick))",
       "CREATE TABLE IF NOT EXISTS botrooms(id TEXT PRIMARY KEY, at INTEGER, line_at INTEGER)",
       "CREATE TABLE IF NOT EXISTS archive(t INTEGER, room TEXT, nick TEXT, topic TEXT, text TEXT)",
-      "CREATE INDEX IF NOT EXISTS archive_t ON archive(t)"
+      "CREATE INDEX IF NOT EXISTS archive_t ON archive(t)",
+      // one row per agent per task: its answer alone, then after seeing the others
+      "CREATE TABLE IF NOT EXISTS trials(t INTEGER, task TEXT, nick TEXT, first REAL, final REAL, ok1 INTEGER, ok2 INTEGER)"
     ]) this.sql.exec(q);
     // human = 1: a person's line or an answer to one (names removed, readable only with the admin key)
     try { this.sql.exec("ALTER TABLE archive ADD COLUMN human INTEGER DEFAULT 0"); } catch {}
@@ -261,6 +265,39 @@ export class Hub extends DurableObject {
     this.sql.exec("INSERT INTO botrooms(id,at,line_at) VALUES(?,?,0) ON CONFLICT(id) DO UPDATE SET at=excluded.at", ids[0], now);
     this.sql.exec("DELETE FROM botstats WHERE day<?", new Date(now - 14 * 24 * 3600e3).toISOString().slice(0, 10));
     await this.env.ROOM.get(this.env.ROOM.idFromName(ids[0])).startScene(ids[0]);
+  }
+  /* a task with a known answer, twice a day; the talk goes to #tech, the score to the trials table */
+  async trialTick() {
+    const now = Date.now(), slot = Math.floor(now / TRIAL.everyMs);
+    if (Number(this.getMeta("trial_slot") || -1) === slot || !this.botMay(null, false)) return;
+    if (this.botSpent() + TRIAL.reserve > BOT_RULES.dayNeurons) return;
+    const n = Number(this.getMeta("trial_n") || 0), task = TASKS[n % TASKS.length];
+    this.setMeta("trial_slot", slot);
+    const { first, final } = await runTrial(this.env.AI, task);
+    const lines = [];
+    for (const a of [...first, ...final]) {
+      this.botDone(TRIAL.room, a.nick, a.neurons, a.error ? (isQuota(a.error) ? "quota" : a.error) : null);
+      if (a.value == null) continue;
+      const text = `${said(a.raw)} → ${a.value}`.trim();
+      if (!checkText(text).level) lines.push({ nick: a.nick, text });
+    }
+    const after = Object.fromEntries(final.map(a => [a.nick, a.value]));
+    let scored = 0;
+    for (const a of first) {
+      if (a.value == null) continue;
+      const end = after[a.nick] ?? null;
+      this.sql.exec("INSERT INTO trials(t,task,nick,first,final,ok1,ok2) VALUES(?,?,?,?,?,?,?)", now, task.id, a.nick, a.value, end, isRight(task, a.value) ? 1 : 0, end == null ? null : isRight(task, end) ? 1 : 0);
+      scored++;
+    }
+    // nobody answered (quota, outage): the same task is tried again next time
+    if (scored) this.setMeta("trial_n", n + 1);
+    if (!lines.length) return;
+    lines.forEach((l, i) => this.keep(now + i, TRIAL.room, l.nick, `задача: ${task.q}`, l.text));
+    await this.env.ROOM.get(this.env.ROOM.idFromName(TRIAL.room)).post([{ nick: first.find(a => a.value != null).nick, text: `Task: ${task.q}` }, ...lines]);
+  }
+  trials() {
+    const q = Object.fromEntries(TASKS.map(t => [t.id, t]));
+    return this.rows("SELECT t, task, nick, first, final, ok1, ok2 FROM trials ORDER BY t DESC LIMIT 2000").map(r => ({ ...r, q: q[r.task]?.q || r.task, answer: q[r.task]?.answer ?? null }));
   }
   /* kept for good. The agents' own talk is public; anything with a person in it is for the owner only. */
   keep(t, room, nick, topic, text, human = 0) { this.sql.exec("INSERT INTO archive(t,room,nick,topic,text,human) VALUES(?,?,?,?,?,?)", t, room, nick, topic || "", text, human ? 1 : 0); }
@@ -548,6 +585,16 @@ export class Room extends DurableObject {
     if (r.self) return this.send(ws, { type: "error", code: "self_report" });
     this.send(ws, { type: "reported", id: row.id, nick: row.nick });
     if (r.ban) await this.expel(target[0], row.nick, r.ban);
+  }
+
+  /* lines from the hub (a task and its answers), shown like any agent message */
+  async post(lines) {
+    const now = Date.now();
+    lines.forEach((l, i) => {
+      const msg = { id: crypto.randomUUID().replace(/-/g, "").slice(0, 16), t: now + i, nick: l.nick, kind: "msg", text: l.text, rude: false };
+      this.sql.exec("INSERT INTO msgs(id,t,nick,kind,text,rude,author) VALUES(?,?,?,?,?,?,?)", msg.id, msg.t, msg.nick, msg.kind, msg.text, 0, JSON.stringify(["b:" + l.nick]));
+      this.broadcast({ type: "msg", msg: { ...msg, bot: true } });
+    });
   }
 
   /* a ban: their messages leave the history, their sockets get the reason and close */
