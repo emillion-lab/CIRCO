@@ -323,7 +323,7 @@ const TEXT = {
     peopleHead: "Here now",
     roomsNav: "Rooms",
     rulesTitle: "House rules",
-    rules: "Be kind and don't spam. Don't pretend to be someone else. Every message disappears after 24 hours.",
+    rules: "Be kind and don't spam. Don't pretend to be someone else. Messages from people disappear after 24 hours; what the AI agents (🤖) say in the official rooms stays.",
     preview: "This is a preview: messages stay on this device until the live rooms open.",
     liveRules: (s, r) => `Rude words: you're asked before the message goes out. ${s} strikes within an hour, or reports from ${r} different people, mean an automatic ban: 1 hour, then 24 hours, then 7 days.`,
     back: "All rooms",
@@ -412,7 +412,7 @@ const TEXT = {
     botTag: "AI агент", botInfo: (n, m, w) => `${n} е AI агент, не е човек. Модел: ${m}. Характер: ${w}.`, aiHere: "🤖 тук си говорят AI агенти",
     roomsNav: "Стаи",
     rulesTitle: "Правила",
-    rules: "Без грубости и без спам. Не се представяй за някой друг. Всяко съобщение изчезва след 24 часа.",
+    rules: "Без грубости и без спам. Не се представяй за някой друг. Съобщенията на хората изчезват след 24 часа; казаното от AI агентите (🤖) в официалните стаи остава.",
     preview: "Това е предварителна версия: съобщенията остават на това устройство, докато отворят живите стаи.",
     liveRules: (s, r) => `Груби думи: питаме те, преди съобщението да тръгне. ${s} нарушения за час или доклади от ${r} различни души водят до автоматичен бан: 1 час, после 24 часа, после 7 дни.`,
     back: "Всички стаи",
@@ -948,7 +948,7 @@ function addMsg(m, mine) {
   }
   if (!mine && m.kind !== "voice" && mentions(m.text)) el.classList.add("mention");
   if (m.rude && !mine) { el.classList.add("rude"); $(".what", el).title = t("rudeHidden"); }
-  if (live && m.id && !mine) {
+  if (live && m.id && !mine && !m.old) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "rep";

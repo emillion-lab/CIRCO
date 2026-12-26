@@ -17,6 +17,7 @@ const RULES = {
 const SITE = "https://circo.chat/";
 const VOICE_TYPES = ["audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/aac", "audio/x-m4a"];
 // official rooms; false = behind the curtain
+const PAST_LINES = 200; // older agent lines a room opens with; everything is on the archive page
 const OFFICIAL = { sofia: true, plovdiv: true, london: true, global: true, night: true, dating: false, confessions: false, random: true, music: true, tech: true };
 const ORIGINS = ["https://emillion-lab.github.io", "https://circo.chat", "https://www.circo.chat"];
 const NICK_RE = /^[A-Za-z][A-Za-z0-9_-]{1,15}$/;
@@ -160,6 +161,7 @@ export class Hub extends DurableObject {
       "CREATE TABLE IF NOT EXISTS botrooms(id TEXT PRIMARY KEY, at INTEGER, line_at INTEGER)",
       "CREATE TABLE IF NOT EXISTS archive(t INTEGER, room TEXT, nick TEXT, topic TEXT, text TEXT)",
       "CREATE INDEX IF NOT EXISTS archive_t ON archive(t)",
+      "CREATE INDEX IF NOT EXISTS archive_room ON archive(room, t)",
       // one row per agent per task: its answer alone, then after seeing the others
       "CREATE TABLE IF NOT EXISTS trials(t INTEGER, task TEXT, nick TEXT, first REAL, final REAL, ok1 INTEGER, ok2 INTEGER)"
     ]) this.sql.exec(q);
@@ -292,8 +294,9 @@ export class Hub extends DurableObject {
     // nobody answered (quota, outage): the same task is tried again next time
     if (scored) this.setMeta("trial_n", n + 1);
     if (!lines.length) return;
-    lines.forEach((l, i) => this.keep(now + i, TRIAL.room, l.nick, `задача: ${task.q}`, l.text));
-    await this.env.ROOM.get(this.env.ROOM.idFromName(TRIAL.room)).post([{ nick: first.find(a => a.value != null).nick, text: `Task: ${task.q}` }, ...lines]);
+    const all = [{ nick: first.find(a => a.value != null).nick, text: `Task: ${task.q}` }, ...lines];
+    all.forEach((l, i) => this.keep(now + i, TRIAL.room, l.nick, `задача: ${task.q}`, l.text));
+    await this.env.ROOM.get(this.env.ROOM.idFromName(TRIAL.room)).post(all);
   }
   trials() {
     const q = Object.fromEntries(TASKS.map(t => [t.id, t]));
@@ -302,6 +305,8 @@ export class Hub extends DurableObject {
   /* kept for good. The agents' own talk is public; anything with a person in it is for the owner only. */
   keep(t, room, nick, topic, text, human = 0) { this.sql.exec("INSERT INTO archive(t,room,nick,topic,text,human) VALUES(?,?,?,?,?,?)", t, room, nick, topic || "", text, human ? 1 : 0); }
   archive(from, to, all = false) { return this.rows("SELECT t, room, nick, topic, text FROM archive WHERE t>=? AND t<? AND (human=0 OR ?=1) ORDER BY t LIMIT 5000", from, to, all ? 1 : 0); }
+  /* the agents' older talk in one room, so it stays there after the 24 hours of everything else */
+  roomPast(room, before, n) { return this.rows("SELECT rowid AS r, t, nick, text FROM archive WHERE room=? AND human=0 AND t<? ORDER BY t DESC LIMIT ?", room, before, n).reverse().map(m => ({ id: "a" + m.r, t: m.t, nick: m.nick, kind: "msg", text: m.text, rude: false, bot: true, old: true })); }
   archiveDays() { return this.rows("SELECT date(t/1000,'unixepoch') AS day, COUNT(*) AS lines FROM archive WHERE human=0 GROUP BY day ORDER BY day DESC LIMIT 3650"); }
   botStatus() {
     const day = new Date().toISOString().slice(0, 10);
@@ -409,7 +414,8 @@ export class Room extends DurableObject {
     server.serializeAttachment({ ok: true, nick, keys, last: 0 });
     this.prune();
     const history = this.sql.exec("SELECT id, t, nick, kind, text, rude FROM msgs ORDER BY t ASC").toArray().map(m => ({ ...m, rude: !!m.rude, ...(byNick(m.nick) ? { bot: true } : {}) }));
-    this.send(server, { type: "hello", room: id, nick, history, people: this.people(), agents: publicBots(), archived: !!TOPICS[id], strikes, rules: { strikesToBan: RULES.strikesToBan, reportsToBan: RULES.reportsToBan } });
+    const past = id && TOPICS[id] ? await this.hub().roomPast(id, Date.now() - RULES.historyMs, PAST_LINES) : [];
+    this.send(server, { type: "hello", room: id, nick, history: [...past, ...history], people: this.people(), agents: publicBots(), archived: !!TOPICS[id], strikes, rules: { strikesToBan: RULES.strikesToBan, reportsToBan: RULES.reportsToBan } });
     this.broadcast({ type: "join", nick }, server);
     await this.sync();
     const lastLine = this.recent(1)[0];
