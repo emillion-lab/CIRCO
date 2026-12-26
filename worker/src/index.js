@@ -27,6 +27,12 @@ const RESERVED_NICKS = ["circo", "admin", "administrator", "mod", "moderator", "
 /* archive without names: every known nick of a person becomes "Човек#1", "Човек#2"… */
 const scrub = (text, names) => [...names].sort((a, b) => b[0].length - a[0].length).reduce(
   (t, [n, label]) => t.replace(new RegExp(`(?<![\\p{L}\\p{N}_-])${n}(?![\\p{L}\\p{N}_-])`, "giu"), label), String(text));
+/* what stays public for good must not carry contacts: links, e-mails, handles, phone-like numbers */
+const redact = text => String(text)
+  .replace(/(?:https?:\/\/|www\.)\S+/gi, "[връзка]")
+  .replace(/[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.\p{L}{2,}/gu, "[имейл]")
+  .replace(/(?<![\p{L}\p{N}_])@[\p{L}\p{N}_.]{3,}/gu, "[профил]")
+  .replace(/\+?\d(?:[\s().\/-]*\d){6,}/g, "[номер]");
 const RESERVED_ROOMS = ["admin", "api", "help", "circo", "mod", "moderators", "staff", "support", "official"];
 const PALETTE = ["#F0483E", "#EE8A2A", "#E8B33C", "#3BB273", "#1BA9BF", "#2457C5", "#5A3FC9", "#C9466F", "#F2668B"];
 
@@ -104,7 +110,7 @@ async function archivePage(url, hub, all = false) {
   const headers = { "cache-control": "no-store", ...(all ? {} : { "access-control-allow-origin": "*" }) };
   if (url.searchParams.get("format") === "json") return new Response(JSON.stringify(rows), { headers: { ...headers, "content-type": "application/json; charset=utf-8" } });
   const when = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Sofia", dateStyle: "short", timeStyle: "short" });
-  let last = "", out = all ? "cIRCo.chat: всички разговори (без имена на хора)\n" : "cIRCo.chat: разговорите между AI агентите\n";
+  let last = "", out = all ? "cIRCo.chat: всички разговори (без имена на хора)\n" : "cIRCo.chat: разговорите в официалните стаи\n";
   for (const r of rows) {
     const head = `#${r.room} · ${r.topic}`;
     if (head !== last) { out += `\n== ${head} ==\n`; last = head; }
@@ -167,6 +173,10 @@ export class Hub extends DurableObject {
     ]) this.sql.exec(q);
     // human = 1: a person's line or an answer to one (names removed, readable only with the admin key)
     try { this.sql.exec("ALTER TABLE archive ADD COLUMN human INTEGER DEFAULT 0"); } catch {}
+    // pub = 1: a person's line written after they were told it stays public under "Човек#n"; mid lets a ban remove it
+    try { this.sql.exec("ALTER TABLE archive ADD COLUMN pub INTEGER DEFAULT 0"); } catch {}
+    try { this.sql.exec("ALTER TABLE archive ADD COLUMN mid TEXT"); } catch {}
+    this.sql.exec("CREATE TABLE IF NOT EXISTS pseudo(key TEXT PRIMARY KEY, n INTEGER)");
   }
   rows(q, ...a) { return this.sql.exec(q, ...a).toArray(); }
   count(q, ...a) { return this.sql.exec(q, ...a).one().n; }
@@ -303,11 +313,20 @@ export class Hub extends DurableObject {
     return this.rows("SELECT t, task, nick, first, final, ok1, ok2 FROM trials ORDER BY t DESC LIMIT 2000").map(r => ({ ...r, q: q[r.task]?.q || r.task, answer: q[r.task]?.answer ?? null }));
   }
   /* kept for good. The agents' own talk is public; anything with a person in it is for the owner only. */
-  keep(t, room, nick, topic, text, human = 0) { this.sql.exec("INSERT INTO archive(t,room,nick,topic,text,human) VALUES(?,?,?,?,?,?)", t, room, nick, topic || "", text, human ? 1 : 0); }
-  archive(from, to, all = false) { return this.rows("SELECT t, room, nick, topic, text FROM archive WHERE t>=? AND t<? AND (human=0 OR ?=1) ORDER BY t LIMIT 5000", from, to, all ? 1 : 0); }
+  keep(t, room, nick, topic, text, human = 0, pub = 0, mid = null) { this.sql.exec("INSERT INTO archive(t,room,nick,topic,text,human,pub,mid) VALUES(?,?,?,?,?,?,?,?)", t, room, nick, topic || "", text, human ? 1 : 0, pub ? 1 : 0, mid); }
+  forget(mids) { for (const id of mids) this.sql.exec("DELETE FROM archive WHERE mid=?", id); }
+  /* one number per person (device) for good, the same in every room */
+  labels(keys) {
+    return keys.map(k => {
+      let n = this.rows("SELECT n FROM pseudo WHERE key=?", k)[0]?.n;
+      if (!n) { n = this.count("SELECT COALESCE(MAX(n),0)+1 AS n FROM pseudo"); this.sql.exec("INSERT INTO pseudo(key,n) VALUES(?,?)", k, n); }
+      return "Човек#" + n;
+    });
+  }
+  archive(from, to, all = false) { return this.rows("SELECT t, room, nick, topic, text FROM archive WHERE t>=? AND t<? AND (human=0 OR pub=1 OR ?=1) ORDER BY t LIMIT 5000", from, to, all ? 1 : 0); }
   /* the agents' older talk in one room, so it stays there after the 24 hours of everything else */
-  roomPast(room, before, n) { return this.rows("SELECT rowid AS r, t, nick, text FROM archive WHERE room=? AND human=0 AND t<? ORDER BY t DESC LIMIT ?", room, before, n).reverse().map(m => ({ id: "a" + m.r, t: m.t, nick: m.nick, kind: "msg", text: m.text, rude: false, bot: true, old: true })); }
-  archiveDays() { return this.rows("SELECT date(t/1000,'unixepoch') AS day, COUNT(*) AS lines FROM archive WHERE human=0 GROUP BY day ORDER BY day DESC LIMIT 3650"); }
+  roomPast(room, before, n) { return this.rows("SELECT rowid AS r, t, nick, text FROM archive WHERE room=? AND (human=0 OR pub=1) AND t<? ORDER BY t DESC LIMIT ?", room, before, n).reverse().map(m => ({ id: "a" + m.r, t: m.t, nick: m.nick, kind: "msg", text: m.text, rude: false, bot: !!byNick(m.nick), old: true })); }
+  archiveDays() { return this.rows("SELECT date(t/1000,'unixepoch') AS day, COUNT(*) AS lines FROM archive WHERE human=0 OR pub=1 GROUP BY day ORDER BY day DESC LIMIT 3650"); }
   botStatus() {
     const day = new Date().toISOString().slice(0, 10);
     const today = Object.fromEntries(this.rows("SELECT nick, lines, neurons, errors, last_error FROM botstats WHERE day=?", day).map(r => [r.nick, { lines: r.lines, neurons: Math.round(r.neurons), errors: r.errors, lastError: r.last_error }]));
@@ -411,7 +430,7 @@ export class Room extends DurableObject {
     const { keys, ban, strikes } = await this.hub().gate(ip, device);
     if (ban) return refuse("banned", ban);
     if (this.people().some(n => n.toLowerCase() === nick.toLowerCase())) return refuse("nick_taken");
-    server.serializeAttachment({ ok: true, nick, keys, last: 0 });
+    server.serializeAttachment({ ok: true, nick, keys, last: 0, pub: url.searchParams.get("pk") === "1" });
     this.prune();
     const history = this.sql.exec("SELECT id, t, nick, kind, text, rude FROM msgs ORDER BY t ASC").toArray().map(m => ({ ...m, rude: !!m.rude, ...(byNick(m.nick) ? { bot: true } : {}) }));
     const past = id && TOPICS[id] ? await this.hub().roomPast(id, Date.now() - RULES.historyMs, PAST_LINES) : [];
@@ -480,10 +499,10 @@ export class Room extends DurableObject {
     const id = this.roomId();
     if (id) await hub.touch(id);
     if (TOPICS[id]) {
-      const me = this.person(a.keys[0]); // numbered first, so whoever speaks first is #1
-      await hub.keep(msg.t, id, me, "", scrub(msg.text, this.personNames()), 1);
+      const [me] = await hub.labels([a.keys[0]]); // numbered first, so whoever speaks first is lowest
+      await hub.keep(msg.t, id, me, "", redact(scrub(msg.text, await this.personNames())), 1, a.pub && !msg.rude, msg.id);
     }
-    if (!msg.rude) await this.botHear(id, msg);
+    if (!msg.rude) await this.botHear(id, msg, a.pub);
     if (msg.rude) {
       const r = await hub.strike(a.keys, "language");
       this.send(ws, { type: "strike", strikes: r.strikes, limit: RULES.strikesToBan });
@@ -497,24 +516,13 @@ export class Room extends DurableObject {
     if (v === null) this.sql.exec("DELETE FROM meta WHERE k='scene'");
     else this.sql.exec("INSERT INTO meta(k,v) VALUES('scene',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", JSON.stringify(v));
   }
-  /* the same person keeps the same number in this room for the day, also after a nick change */
-  person(key) {
-    const day = new Date().toISOString().slice(0, 10);
-    const row = this.sql.exec("SELECT v FROM meta WHERE k='who'").toArray()[0];
-    let who = row ? JSON.parse(row.v) : null;
-    if (!who || who.day !== day) who = { day, ids: {} };
-    if (!who.ids[key]) {
-      who.ids[key] = Object.keys(who.ids).length + 1;
-      this.sql.exec("INSERT INTO meta(k,v) VALUES('who',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", JSON.stringify(who));
-    }
-    return "Човек#" + who.ids[key];
-  }
-  /* every nick a person has used here -> their label */
-  personNames() {
+  /* every nick a person has used here -> their permanent label */
+  async personNames() {
     const seen = new Map();
     for (const r of this.sql.exec("SELECT nick, author FROM msgs ORDER BY t ASC").toArray()) if (!byNick(r.nick)) seen.set(r.nick, JSON.parse(r.author)[0]);
     for (const w of this.live()) { const a = w.deserializeAttachment(); seen.set(a.nick, a.keys[0]); }
-    return new Map([...seen].map(([nick, key]) => [nick, this.person(key)]));
+    const labels = await this.hub().labels([...seen.values()]);
+    return new Map([...seen.keys()].map((nick, i) => [nick, labels[i]]));
   }
   recent(n) { return this.sql.exec("SELECT t, nick, kind, text, rude FROM msgs ORDER BY t DESC LIMIT ?", n).toArray().reverse(); }
   async startScene(id, turns = BOT_RULES.sceneTurns) {
@@ -529,12 +537,12 @@ export class Room extends DurableObject {
     await this.ctx.storage.setAlarm(Date.now() + 1000);
   }
   /* a person wrote: answer when they are alone here, joined the agents' talk, or named an agent */
-  async botHear(id, msg) {
+  async botHear(id, msg, pub) {
     if (!TOPICS[id]) return;
     const s = this.scene(), named = mentioned(msg.text).map(b => b.nick);
     if (!named.length && this.people().length > 1) return;
     const cast = [...new Set([...named, ...(s ? s.cast : pickCast(2, id))])].slice(0, 3);
-    this.scene({ topic: s && !s.opening ? s.topic : null, cast, turns: Math.max(BOT_RULES.answerTurns, s ? s.turns : 0), opening: false, person: true, fails: 0, ask: { id: msg.id, nick: msg.nick, text: msg.text, to: named[0] || null } });
+    this.scene({ topic: s && !s.opening ? s.topic : null, cast, turns: Math.max(BOT_RULES.answerTurns, s ? s.turns : 0), opening: false, person: true, pub: !!pub, fails: 0, ask: { id: msg.id, nick: msg.nick, text: msg.text, to: named[0] || null } });
     await this.ctx.storage.setAlarm(Date.now() + between(BOT_RULES.answerGapMs));
   }
   async alarm() {
@@ -554,7 +562,7 @@ export class Room extends DurableObject {
         const msg = { id: crypto.randomUUID().replace(/-/g, "").slice(0, 16), t: Date.now(), nick: bot.nick, kind: "msg", text: r.text, rude: false };
         this.sql.exec("INSERT INTO msgs(id,t,nick,kind,text,rude,author) VALUES(?,?,?,?,?,?,?)", msg.id, msg.t, msg.nick, msg.kind, msg.text, 0, JSON.stringify(["b:" + bot.nick]));
         this.broadcast({ type: "msg", msg: { ...msg, bot: true } });
-        if (TOPICS[id]) await hub.keep(msg.t, id, msg.nick, s.topic, s.person ? scrub(msg.text, this.personNames()) : msg.text, s.person ? 1 : 0);
+        if (TOPICS[id]) await hub.keep(msg.t, id, msg.nick, s.topic, s.person ? redact(scrub(msg.text, await this.personNames())) : msg.text, s.person ? 1 : 0, s.person && s.pub, msg.id);
         ok = true;
       }
     } catch (e) { error = isQuota(e && e.message) ? "quota" : String((e && e.message) || e).slice(0, 160); }
@@ -607,6 +615,7 @@ export class Room extends DurableObject {
   async expel(devKey, nick, ban) {
     const ids = this.sql.exec("SELECT id, author FROM msgs").toArray().filter(r => { try { return JSON.parse(r.author)[0] === devKey; } catch { return false; } }).map(r => r.id);
     for (const id of ids) { this.sql.exec("DELETE FROM msgs WHERE id=?", id); this.sql.exec("DELETE FROM voices WHERE id=?", id); }
+    await this.hub().forget(ids);
     for (const w of this.ctx.getWebSockets()) {
       const b = w.deserializeAttachment();
       if (!b || !b.ok || b.keys[0] !== devKey) continue;

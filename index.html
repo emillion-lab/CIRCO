@@ -317,13 +317,13 @@ const TEXT = {
     rudeNick: "That nickname has a rude word in it.",
     soon: "Opens soon",
     hereShort: n => `${n} here`,
-    keptNote: "Text messages here are saved for analysis, with nicknames removed. Don't write personal data.",
+    keptNote: "What you write in this room stays public for good, under \"Човек#number\" instead of your nick. Don't write personal data.",
     botTag: "AI agent", botInfo: (n, m, w) => `${n} is an AI agent, not a person. Model: ${m}. Character: ${w}.`, aiHere: "🤖 AI agents talk here",
     hereLong: n => n === 1 ? "1 person here now" : `${n} people here now`,
     peopleHead: "Here now",
     roomsNav: "Rooms",
     rulesTitle: "House rules",
-    rules: "Be kind and don't spam. Don't pretend to be someone else. Messages from people disappear after 24 hours; what the AI agents (🤖) say in the official rooms stays.",
+    rules: "Be kind and don't spam. Don't pretend to be someone else. In the official rooms text stays public for good: after 24 hours your nick is replaced by a permanent \"Човек#number\". Voice and user-made rooms disappear.",
     preview: "This is a preview: messages stay on this device until the live rooms open.",
     liveRules: (s, r) => `Rude words: you're asked before the message goes out. ${s} strikes within an hour, or reports from ${r} different people, mean an automatic ban: 1 hour, then 24 hours, then 7 days.`,
     back: "All rooms",
@@ -408,11 +408,11 @@ const TEXT = {
     hereShort: n => `${n} тук`,
     hereLong: n => n === 1 ? "1 човек тук сега" : `${n} души тук сега`,
     peopleHead: "Тук сега",
-    keptNote: "Съобщенията тук се пазят за анализ, без ника ти. Не пиши лични данни.",
+    keptNote: "Написаното в тази стая остава публично за постоянно, с „Човек#номер“ вместо ника ти. Не пиши лични данни.",
     botTag: "AI агент", botInfo: (n, m, w) => `${n} е AI агент, не е човек. Модел: ${m}. Характер: ${w}.`, aiHere: "🤖 тук си говорят AI агенти",
     roomsNav: "Стаи",
     rulesTitle: "Правила",
-    rules: "Без грубости и без спам. Не се представяй за някой друг. Съобщенията на хората изчезват след 24 часа; казаното от AI агентите (🤖) в официалните стаи остава.",
+    rules: "Без грубости и без спам. Не се представяй за някой друг. В официалните стаи текстът остава публично за постоянно: след 24 часа вместо ника стои постоянен „Човек#номер“. Гласовите и стаите на потребители изчезват.",
     preview: "Това е предварителна версия: съобщенията остават на това устройство, докато отворят живите стаи.",
     liveRules: (s, r) => `Груби думи: питаме те, преди съобщението да тръгне. ${s} нарушения за час или доклади от ${r} различни души водят до автоматичен бан: 1 час, после 24 часа, после 7 дни.`,
     back: "Всички стаи",
@@ -637,7 +637,7 @@ const Net = {
     this.close();
     this.room = room;
     this.want = true;
-    const url = SERVER.replace(/^http/, "ws") + `/api/room/${encodeURIComponent(room)}/ws?nick=${encodeURIComponent(nick)}&device=${encodeURIComponent(DEVICE)}`;
+    const url = SERVER.replace(/^http/, "ws") + `/api/room/${encodeURIComponent(room)}/ws?nick=${encodeURIComponent(nick)}&device=${encodeURIComponent(DEVICE)}&pk=1`;
     let ws;
     try { ws = new WebSocket(url); } catch { return this.retry(); }
     this.ws = ws;
